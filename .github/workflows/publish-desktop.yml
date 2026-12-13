@@ -1,0 +1,53 @@
+name: Publish desktop update
+on:
+  push:
+    branches: [main]
+    paths: ['release-payload.json']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify and stage release assets
+        shell: python
+        run: |
+          import base64,json,hashlib,pathlib,re,zipfile,subprocess,sys
+          payload=json.loads(pathlib.Path("release-payload.json").read_text(encoding="utf-8"))
+          m=payload["manifest"]
+          v=m["version"]
+          assert re.fullmatch(r"\d+\.\d+\.\d+",v)
+          name=f"BTC-Futures-Quant-App-v{v}.zip"
+          assert m["url"]==f"https://github.com/ybh651012/BTC-Futures-Quant/releases/download/v{v}/{name}"
+          data=base64.b64decode(payload["app_base64"],validate=True)
+          assert hashlib.sha256(data).hexdigest()==m["sha256"]
+          d=pathlib.Path("dist");d.mkdir(exist_ok=True)
+          (d/name).write_bytes(data)
+          (d/"update.json").write_text(json.dumps(m,indent=2),encoding="utf-8")
+          with zipfile.ZipFile(d/name) as z:
+              assert z.testzip() is None
+              for p in z.namelist():
+                  assert pathlib.PurePosixPath(p).name==p and p.endswith(".py")
+              z.extractall("stage")
+          code=pathlib.Path("stage/main.py").read_text(encoding="utf-8")
+          assert re.search(r'VERSION\s*=\s*["\']'+re.escape(v)+r'["\']',code)
+          subprocess.run([sys.executable,"stage/main.py","--self-test"],check=True)
+      - name: Publish verified desktop update
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $m=Get-Content dist/update.json | ConvertFrom-Json
+          $tag="v"+$m.version
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { throw "Release already exists; do not overwrite published bytes" }
+          gh release create $tag "dist/BTC-Futures-Quant-App-$tag.zip" "dist/update.json" --target "${{ github.sha }}" --title "BTC Futures Quant $tag" --notes "Verified paper-trading research update." --latest
+          if ($LASTEXITCODE -ne 0) { throw "Release failed" }
